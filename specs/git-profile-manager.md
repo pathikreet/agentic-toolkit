@@ -1,8 +1,8 @@
 # Technical Specification: Multi-Profile `git` and `gh` CLI Setup on macOS
 
-**Document Version:** 1.0  
+**Document Version:** 2.0  
 **Target Environment:** macOS (zsh default shell)  
-**Scope:** Multi-account identity management (`user.name`, `user.email`) and credential routing across `github.com` and GitHub Enterprise Server (GHES) using `git` CLI and GitHub CLI (`gh`).
+**Scope:** Multi-account identity management (`user.name`, `user.email`) and credential routing across `github.com` (Personal & Work Cloud) and GitHub Enterprise Server (e.g., `gecgithub01.walmart.com`) using `git` CLI and GitHub CLI (`gh`).
 
 ---
 
@@ -59,15 +59,14 @@ git config --show-origin credential.helper
 
 ---
 
-## 3. Directory Structure & Profile Matrix
+## 3. Unified Directory Structure & Profile Matrix
 
-To isolate identities cleanly, map each GitHub profile to a dedicated parent directory on macOS:
+Because Git routes credentials per hostname (`https://github.com` vs. `https://gecgithub01.walmart.com`), you can consolidate **both Work Cloud and Work Enterprise** under a single `~/work/` directory while keeping Personal projects under `~/personal/`.
 
-| Profile Name | Host | Local Directory Path | Dedicated Git Config |
+| Profile Scope | Hosts Covered | Local Directory Path | Dedicated Git Config |
 | :--- | :--- | :--- | :--- |
-| **Personal** | `github.com` | `~/personal/` | `~/.gitconfig-personal` |
-| **Work (Cloud)** | `github.com` | `~/work-cloud/` | `~/.gitconfig-work-cloud` |
-| **Work (Enterprise)** | `github.enterprise.corp` *(custom)* | `~/work-enterprise/` | `~/.gitconfig-work-enterprise` |
+| **Personal** | `github.com` (Personal account) | `~/personal/` | `~/.gitconfig-personal` |
+| **Work (Unified)** | `github.com` (Work Cloud) + `gecgithub01.walmart.com` (Work Enterprise) | `~/work/` | `~/.gitconfig-work` |
 
 ### Master `~/.gitconfig` Template
 Configure `~/.gitconfig` to route directories to their respective profile files. **Always include the trailing slash (`/`) in `gitdir:` patterns.**
@@ -76,12 +75,11 @@ Configure `~/.gitconfig` to route directories to their respective profile files.
 [includeIf "gitdir:~/personal/"]
     path = ~/.gitconfig-personal
 
-[includeIf "gitdir:~/work-cloud/"]
-    path = ~/.gitconfig-work-cloud
-
-[includeIf "gitdir:~/work-enterprise/"]
-    path = ~/.gitconfig-work-enterprise
+[includeIf "gitdir:~/work/"]
+    path = ~/.gitconfig-work
 ```
+
+*(Note: If you use a different `user.email` between Work Cloud and Work Enterprise, set your primary email in `~/.gitconfig-work` and override `user.email` in the local `.git/config` of exceptions, or split `~/work/` into two subfolders).*
 
 ---
 
@@ -90,7 +88,7 @@ Configure `~/.gitconfig` to route directories to their respective profile files.
 Credentials for both `git` and `gh` can be stored using macOS Keychain or alternative backends depending on security and workflow requirements:
 
 ### A. For `gh` CLI
-1. **macOS Keychain (Default):** Stores OAuth tokens encrypted in the system keyring under service entries like `gh:github.com` and `gh:github.enterprise.corp`. `~/.config/gh/hosts.yml` stores only usernames and protocols.
+1. **macOS Keychain (Default):** Stores OAuth tokens encrypted in the system keyring under service entries like `gh:github.com` and `gh:gecgithub01.walmart.com`. `~/.config/gh/hosts.yml` stores only usernames and protocols.
 2. **Plain-Text File (`--insecure-storage`):** Passing `gh auth login --insecure-storage` writes the `oauth_token` directly into `~/.config/gh/hosts.yml`. *Use only in headless/CI environments where Keychain is locked.*
 3. **Environment Variables (Ephemeral Override):** Setting `GH_TOKEN` (for `github.com`) or `GH_ENTERPRISE_TOKEN` (for GHES) overrides Keychain and `hosts.yml` for the current shell session.
 
@@ -113,66 +111,62 @@ Choose **one** of the three authentication architectures below depending on your
 
 ### Option 1: Unified `gh` Auth for Both `gh` and `git` (HTTPS) — *Recommended for HTTPS*
 
-`gh` manages authentication for all three accounts in macOS Keychain, and `git` borrows credentials from `gh` during `push`/`pull`.
+`gh` manages authentication for all three accounts in macOS Keychain, and `git` borrows credentials from `gh` during `push`/`pull`. Different hosts (`github.com` vs. `gecgithub01.walmart.com`) are isolated automatically; only `github.com` requires switching active users between `~/personal/` and `~/work/`.
 
-#### Step 1: Authenticate All Profiles in `gh`
+#### Step 1: Authenticate All Three Profiles in `gh`
 ```bash
 # 1. Personal account on github.com
 gh auth login --hostname github.com --git-protocol https
 
-# 2. Work account on github.com (adds second user under same host)
+# 2. Work Cloud account on github.com (adds second user under same host)
 gh auth login --hostname github.com --git-protocol https
 
-# 3. Work account on GitHub Enterprise Server
-gh auth login --hostname github.enterprise.corp --git-protocol https
+# 3. Work Enterprise account on GitHub Enterprise Server
+gh auth login --hostname gecgithub01.walmart.com --git-protocol https
 
 # Verify all accounts are registered
 gh auth status
 ```
 
-#### Step 2: Configure `gh` as `git`'s Credential Helper
-Run `gh auth setup-git` (or add the blocks below to `~/.gitconfig`). Ensure no conflicting `helper = osxkeychain` or `extraheader` entries remain.
+#### Step 2: Populate Profile `.gitconfig-*` Files
+Ensure no conflicting global `helper = osxkeychain` or `extraheader` entries remain in `~/.gitconfig`.
 
+**`~/.gitconfig-personal`:**
 ```ini
-[credential "https://github.com"]
-    helper = 
-    helper = !/opt/homebrew/bin/gh auth git-credential
-
-[credential "https://github.enterprise.corp"]
-    helper = 
-    helper = !/opt/homebrew/bin/gh auth git-credential
-```
-*(Note: Verify `gh` binary path via `which gh`; Intel Macs typically use `/usr/local/bin/gh`).*
-
-#### Step 3: Populate Profile `.gitconfig-*` Files
-```ini
-# ~/.gitconfig-personal
 [user]
     name = Personal Name
     email = personal@example.com
 
-# ~/.gitconfig-work-cloud
-[user]
-    name = Work Name
-    email = work@company.com
-
-# ~/.gitconfig-work-enterprise
-[user]
-    name = Work Name
-    email = work@enterprise.corp
+[credential "https://github.com"]
+    helper =
+    helper = !/opt/homebrew/bin/gh auth git-credential
 ```
 
-#### Step 4: Add Automatic Directory-Switching Hook to `~/.zshrc`
-Because `github.com` hosts two accounts (Personal and Work Cloud), `gh` must switch the active `github.com` user when changing directories:
+**`~/.gitconfig-work`:**
+```ini
+[user]
+    name = Work Name
+    email = work@walmart.com
+
+[credential "https://gecgithub01.walmart.com"]
+    helper =
+    helper = !/opt/homebrew/bin/gh auth git-credential
+
+[credential "https://github.com"]
+    helper =
+    helper = !/opt/homebrew/bin/gh auth git-credential
+```
+*(Note: Verify `gh` binary path via `which gh`; Intel Macs typically use `/usr/local/bin/gh`).*
+
+#### Step 3: Add Automatic Directory-Switching Hook to `~/.zshrc`
+Because `github.com` hosts two accounts (Personal and Work Cloud), `gh` switches the active `github.com` user when changing directories. `gecgithub01.walmart.com` remains active as your Enterprise user regardless of directory because it is a distinct host.
 
 ```zsh
 auto_switch_gh() {
-  if [[ "$PWD" == "$HOME/personal"* ]]; then
-    gh auth switch --hostname github.com --user PERSONAL_USERNAME >/dev/null 2>&1
-  elif [[ "$PWD" == "$HOME/work-cloud"* ]]; then
+  if [[ "$PWD" == "$HOME/work"* ]]; then
     gh auth switch --hostname github.com --user WORK_CLOUD_USERNAME >/dev/null 2>&1
-  elif [[ "$PWD" == "$HOME/work-enterprise"* ]]; then
-    gh auth switch --hostname github.enterprise.corp --user WORK_ENT_USERNAME >/dev/null 2>&1
+  elif [[ "$PWD" == "$HOME/personal"* ]]; then
+    gh auth switch --hostname github.com --user PERSONAL_USERNAME >/dev/null 2>&1
   fi
 }
 
@@ -197,32 +191,33 @@ By default, `osxkeychain` matches only by hostname (`github.com`), causing two `
 ```
 
 #### Step 2: Populate Profile `.gitconfig-*` Files with Usernames
+
+**`~/.gitconfig-personal`:**
 ```ini
-# ~/.gitconfig-personal
 [user]
     name = Personal Name
     email = personal@example.com
+
 [credential "https://github.com"]
     username = PERSONAL_USERNAME
+```
 
-# ~/.gitconfig-work-cloud
+**`~/.gitconfig-work`:**
+```ini
 [user]
     name = Work Name
-    email = work@company.com
+    email = work@walmart.com
+
+[credential "https://gecgithub01.walmart.com"]
+    username = WORK_ENT_USERNAME
+
 [credential "https://github.com"]
     username = WORK_CLOUD_USERNAME
-
-# ~/.gitconfig-work-enterprise
-[user]
-    name = Work Name
-    email = work@enterprise.corp
-[credential "https://github.enterprise.corp"]
-    username = WORK_ENT_USERNAME
 ```
 *On first `git push` or `git pull` inside each directory, macOS will prompt for that user's Personal Access Token (PAT) and save it distinctly in macOS Keychain.*
 
 #### Step 3: Configure `gh` Separately
-Log into `gh` for CLI commands (`gh pr`, `gh issue`) using `gh auth login` and use the `~/.zshrc` `auto_switch_gh` hook from Option 1, **without** running `gh auth setup-git`.
+Log into `gh` for CLI commands (`gh pr`, `gh issue`) using `gh auth login` and use the `~/.zshrc` `auto_switch_gh` hook from Option 1, **without** configuring `gh auth git-credential` in your `.gitconfig` files.
 
 ---
 
@@ -233,8 +228,8 @@ Use this option if you authenticate `git` via dedicated SSH keypairs per account
 #### Step 1: Generate Separate SSH Keys & Add to macOS Keychain
 ```bash
 ssh-keygen -t ed25519 -C "personal@example.com" -f ~/.ssh/id_ed25519_personal
-ssh-keygen -t ed25519 -C "work@company.com" -f ~/.ssh/id_ed25519_work_cloud
-ssh-keygen -t ed25519 -C "work@enterprise.corp" -f ~/.ssh/id_ed25519_work_ent
+ssh-keygen -t ed25519 -C "work@walmart.com" -f ~/.ssh/id_ed25519_work_cloud
+ssh-keygen -t ed25519 -C "work@walmart.com" -f ~/.ssh/id_ed25519_work_ent
 
 # Store key passphrases in macOS Keychain
 ssh-add --apple-use-keychain ~/.ssh/id_ed25519_personal
@@ -260,7 +255,7 @@ Host github-work-cloud
     IdentityFile ~/.ssh/id_ed25519_work_cloud
 
 Host github-work-ent
-    HostName github.enterprise.corp
+    HostName gecgithub01.walmart.com
     User git
     AddKeysToAgent yes
     UseKeychain yes
@@ -268,44 +263,45 @@ Host github-work-ent
 ```
 
 #### Step 3: Map SSH Aliases Automatically in Profile `.gitconfig-*` Files
-Using `url.<alias>.insteadOf` allows you to clone standard URLs (`git@github.com:org/repo.git`) without manually editing remote URLs:
+Using `url.<alias>.insteadOf` allows you to clone standard SSH URLs without manually editing remote URLs:
 
+**`~/.gitconfig-personal`:**
 ```ini
-# ~/.gitconfig-personal
 [user]
     name = Personal Name
     email = personal@example.com
+
 [url "git@github-personal:"]
     insteadOf = git@github.com:
+```
 
-# ~/.gitconfig-work-cloud
+**`~/.gitconfig-work`:**
+```ini
 [user]
     name = Work Name
-    email = work@company.com
+    email = work@walmart.com
+
 [url "git@github-work-cloud:"]
     insteadOf = git@github.com:
 
-# ~/.gitconfig-work-enterprise
-[user]
-    name = Work Name
-    email = work@enterprise.corp
 [url "git@github-work-ent:"]
-    insteadOf = git@github.enterprise.corp:
+    insteadOf = git@gecgithub01.walmart.com:
 ```
 
 #### Step 4: Configure `gh` CLI
 1. Run `gh auth login` for each of the three accounts (select `SSH` as preferred Git protocol if cloning via `gh repo clone`).
-2. Add the `auto_switch_gh` hook to `~/.zshrc` (from Option 1) so `gh pr` and `gh api` commands target the active account in each directory.
+2. Add the `auto_switch_gh` hook to `~/.zshrc` (from Option 1) so `gh pr` and `gh api` commands target the active `github.com` account in each directory.
 
 ---
 
 ## 6. Verification Checklist
 
-Run these checks inside a repository under each directory (`~/personal/`, `~/work-cloud/`, `~/work-enterprise/`):
+Run these checks inside a repository under each directory (`~/personal/` and `~/work/`):
 
 1. **Identity Check:** `git config user.email` returns the expected profile email.
-2. **Origin Trace:** `git config --show-origin user.email` confirms the value originates from `~/.gitconfig-<profile>`.
-3. **`gh` Active User Check:** `gh auth status` shows the active checkmark (`✓`) on the matching username for that directory's host.
-4. **Transport Check:**
+2. **Origin Trace:** `git config --show-origin user.email` confirms the value originates from `~/.gitconfig-personal` or `~/.gitconfig-work`.
+3. **Credential Helper Trace (Options 1 & 2):** `git config --show-origin credential.https://github.com.helper` confirms the active helper.
+4. **`gh` Active User Check:** `gh auth status` shows the active checkmark (`✓`) on the matching username for `github.com` (and confirms your Enterprise account is logged in under `gecgithub01.walmart.com`).
+5. **Transport Check:**
    * *HTTPS (Options 1 & 2):* `git ls-remote origin` succeeds without prompting for a password.
-   * *SSH (Option 3):* `ssh -T git@github-personal` (and other aliases) authenticates as the expected username.
+   * *SSH (Option 3):* `ssh -T git@github-personal`, `ssh -T git@github-work-cloud`, and `ssh -T git@github-work-ent` authenticate as the expected usernames.
