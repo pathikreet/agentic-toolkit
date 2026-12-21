@@ -1,307 +1,137 @@
-# Technical Specification: Multi-Profile `git` and `gh` CLI Setup on macOS
+# GitProfileManager Technical Specification
 
-**Document Version:** 2.0  
-**Target Environment:** macOS (zsh default shell)  
-**Scope:** Multi-account identity management (`user.name`, `user.email`) and credential routing across `github.com` (Personal & Work Cloud) and GitHub Enterprise Server (e.g., `gecgithub01.walmart.com`) using `git` CLI and GitHub CLI (`gh`).
+**Version:** 3.0 (requirements draft)  
+**First release:** Apple Silicon macOS (`arm64`), with zsh as the default shell for interactive validation  
+**Deliverable:** Rust CLI with an interactive terminal UI (TUI) for setup, reconciliation, and other operations that require confirmation
 
----
+This specification consolidates the original multi-profile Git and GitHub CLI setup with the product requirements. Finalize the open decisions and validate the integration assumptions before starting implementation.
 
-## 1. Architecture & Tool Separation
+ 
+## 1. Scope and defaults
 
-Understanding how `git` and `gh` interact prevents credential collisions when managing multiple identities on the same machine.
+**Setup defaults to creating only a `work` profile. Any existing Git setup—personal, work, custom, or unclassified—is preserved unless the user explicitly approves a change during reconciliation.**
 
-| Responsibility | `git` CLI | `gh` CLI |
-| :--- | :--- | :--- |
-| **Primary Config Files** | `~/.gitconfig`, `~/.config/git/config`, `.git/config` | `~/.config/gh/config.yml`, `~/.config/gh/hosts.yml` |
-| **Commit Author Identity** | Controls `user.name` and `user.email` via `.gitconfig`. | Does **not** read or modify Git commit author details. |
-| **API & CLI Operations** | N/A | Reads active host/user from `hosts.yml` and retrieves OAuth token from storage. |
-| **Git Transport Auth** | Delegates HTTPS auth to a `credential.helper` or delegates SSH auth to `ssh` / `core.sshCommand`. | Can act as a `git` HTTPS credential helper (`gh auth git-credential`). |
+- Support `work`, `personal`, and user-named profiles. Users may add or remove profiles after initial setup.
+- A profile can have multiple Git author identities and multiple provider accounts, including more than one account or identity on the same host.
+- After setup, users continue to run their existing `git` and `gh` commands. The manager is not required as the entry point for routine Git operations.
+- Design path resolution and platform integrations so Windows and Linux can be added later. Do not claim support for those systems or Intel macOS in the first release.
 
----
+ 
+## 2. Profiles, identities, and account selection
 
-## 2. `.gitconfig` Precedence & Override Hierarchy
+**Git author identity and authentication are independent.** An identity supplies `user.name` and `user.email`. A provider account is keyed by provider, hostname, and account name, and has a credential method. The manager assigns identities and accounts through profile rules; it must not infer the authentication account from an author email.
 
-Git reads configuration files from broadest scope to narrowest scope. **Settings in higher-precedence (narrower) files overwrite identical keys from lower-precedence (broader) files.**
+For example, `work` can use GitHub.com and a GitHub Enterprise Server (GHES), or GHES and Bitbucket. An identity can be shared across routes, or a narrower route can have its own author name and email. GitHub CLI (`gh`) manages its own API authentication separately; it does not select Git's commit author.
 
-### Order of Precedence (Highest Priority / Wins Overwrites $\rightarrow$ Lowest Priority)
+### Directory-based default
 
-1. **Command-Line Flags (`git -c key=value`)**
-   * *Scope:* Single command execution only.
-   * *Behavior:* Overwrites all configuration files below.
-2. **Worktree Config (`$GIT_DIR/config.worktree`)**
-   * *Scope:* Active only when using `git worktree` and `extensions.worktreeConfig = true` is enabled.
-   * *Behavior:* Overwrites Local, Global, and System configs for that specific worktree.
-3. **Local Repository Config (`.git/config`)**
-   * *Scope:* Single repository only.
-   * *Behavior:* Overwrites Global and System configs.
-4. **Global User Config (`~/.gitconfig` and `~/.config/git/config`)**
-   * *Scope:* Current macOS user across all repositories.
-   * *Behavior:* Overwrites System config.
-   * *Internal Precedence:* If both global files exist, Git reads `~/.config/git/config` first, and **`~/.gitconfig` overwrites** conflicting keys.
-5. **System Config (`/etc/gitconfig` or `/opt/homebrew/etc/gitconfig` / `/usr/local/etc/gitconfig`)**
-   * *Scope:* All users and repositories on the Mac.
-   * *Behavior:* Lowest file-based priority; overwritten by all levels above.
+Use Git `includeIf "gitdir:…/"` rules with trailing slashes to select the profile from a repository's Git directory. A matched profile supplies its Git identity and the applicable credential configuration for the remote host. The remote URL is used within that profile to match credentials; it is not an alternative to directory-based profile selection in v1.
 
-### Conditional Includes (`includeIf`) Evaluation Rule
-* `includeIf` directives inside `~/.gitconfig` are evaluated **in top-to-bottom order** at the Global level.
-* If an `includeIf` block appears *after* a default `[user]` block in `~/.gitconfig`, the included file overwrites the default `[user]` block.
-* Local (`.git/config`) and Worktree configs still overwrite anything loaded via `includeIf`.
+| Directory layout | Example | Behavior |
+| --- | --- | --- |
+| One root per profile | `~/work/`, optionally `~/personal/` | A single work root can map distinct remote hosts to distinct accounts. |
+| Subroots for exceptions | `~/work/client-a/`, `~/work/client-b/` | Narrower rules can select different identities or accounts for the same host. Load broad rules before exceptions; verify both effective identity and helper resolution. |
+| Register an existing directory | `~/projects/client-a/` | Enroll a directory in place without moving repositories. Show how broad the matching rule is before applying it. |
 
-### Diagnostic Commands
-```bash
-# List every active setting and the exact file it originated from
-git config --list --show-origin
+For an unregistered directory, offer to create a subroot, register the directory in place, or leave it unmanaged. Outside registered roots, preserve normal Git behavior rather than silently selecting `work`. If the effective route is ambiguous, ask for a narrower directory mapping or leave it unmanaged. Defer alternate profile selectors to a later phase.
 
-# Verify which file won for a specific key
-git config --show-origin user.email
-git config --show-origin credential.helper
-```
+`gitdir:` evaluates the repository's Git directory, not simply the shell's working directory. Linked worktrees, Git directories outside the checkout, and symlinked paths must be verified before the tool claims to route them correctly. When native Git cannot reliably select a destination profile during the first private clone, offer a profile-aware clone that applies the resolved configuration for that command only. Do not rewrite global config or expose credentials on the command line to perform the clone.
 
----
+### Git configuration precedence
 
-## 3. Unified Directory Structure & Profile Matrix
+For single-valued settings such as `user.email`, the usual highest-to-lowest order is command-line overrides, enabled worktree config, repository-local config, global config, and system config. With the default global paths, Git reads the XDG global file before `~/.gitconfig`. Includes are evaluated where they appear. Credential helpers are multi-valued: their order and any empty reset entries matter, so a scalar precedence check is not sufficient.
 
-Because Git routes credentials per hostname (`https://github.com` vs. `https://gecgithub01.walmart.com`), you can consolidate **both Work Cloud and Work Enterprise** under a single `~/work/` directory while keeping Personal projects under `~/personal/`.
+ 
+## 3. Authentication
 
-| Profile Scope | Hosts Covered | Local Directory Path | Dedicated Git Config |
-| :--- | :--- | :--- | :--- |
-| **Personal** | `github.com` (Personal account) | `~/personal/` | `~/.gitconfig-personal` |
-| **Work (Unified)** | `github.com` (Work Cloud) + `gecgithub01.walmart.com` (Work Enterprise) | `~/work/` | `~/.gitconfig-work` |
+### Recommended: HTTPS with `gh` and macOS Keychain
 
-### Master `~/.gitconfig` Template
-Configure `~/.gitconfig` to route directories to their respective profile files. **Always include the trailing slash (`/`) in `gitdir:` patterns.**
+- Recommend `gh` for GitHub.com and GHES where supported. Reuse an existing installation. If `gh` is missing and the user selects it, show the supported installation method and install it after approval. Do not silently install a package manager.
+- Use the provider's existing OAuth flow through `gh`, with macOS Keychain for storage. Do not implement OAuth or copy tokens into manager state. Do not use insecure storage or silently fall back to plaintext. If the manager cannot guarantee the selected login flow will meet its Keychain and Git-config preservation requirements, don't run it unattended.
+- Use `gh` as a Git HTTPS credential helper only where its account selection is verified. For multiple accounts on the same host, Git operations in simultaneous terminals must not depend on which shell last switched the shared `gh` account. Use a compatible account-aware helper for Git when `gh` routing cannot provide that isolation.
+- `includeIf` does not switch the active `gh` API account. Show the effective `gh` account where supported and document explicit switching. Do not install an automatic directory hook that changes the shared active account. An opt-in isolated shell context is a design option, not a v1 promise.
+- Detect relevant credential environment overrides, such as `GH_TOKEN` or `GH_ENTERPRISE_TOKEN`, without displaying their values. Warn when an override prevents verifying the selected account.
 
-```ini
-[includeIf "gitdir:~/personal/"]
-    path = ~/.gitconfig-personal
+### Plain Git and existing authentication
 
-[includeIf "gitdir:~/work/"]
-    path = ~/.gitconfig-work
-```
+- If the user declines `gh`, continue with plain `git` and a compatible credential helper. Git itself does not provide generic OAuth login. For GitHub, GHES, Bitbucket, or another supported provider, use an existing provider-compatible OAuth helper where available. Otherwise, explain the provider's supported token flow and offer secure storage via macOS Keychain, for example through `osxkeychain`.
+- Verify that the helper distinguishes the intended accounts. Where needed and supported, scope credentials by URL path and username. The mere presence of a Keychain entry does not prove correct account routing.
+- Preserve existing SSH aliases, keys, remote URLs, and settings unless the user approves an in-scope change. Automated SSH provisioning, key uploads, and SSH alias rewrites are not requirements for the first release.
+- Report existing incompatible helpers, plaintext credential sources, or authentication overrides without exposing their contents. Do not delete, revoke, or migrate credentials silently.
 
-*(Note: If you use a different `user.email` between Work Cloud and Work Enterprise, set your primary email in `~/.gitconfig-work` and override `user.email` in the local `.git/config` of exceptions, or split `~/work/` into two subfolders).*
+ 
+## 4. Setup and reconciliation TUI
 
----
+**Restructure existing Git configuration without rewriting its settings.** The manager may move an existing config file intact and replace its entry point with a manager-owned routing file. For example, it may move `~/.gitconfig` to `~/.gitconfig-work` and create a new `~/.gitconfig` containing the appropriate `includeIf` rule. Do not edit values or reorder entries in the original file, overwrite an existing destination, or edit repository-local config as part of reconciliation. Put new manager-owned settings in separate files.
 
-## 4. Credential Storage Mechanisms on macOS
+Moving a global config into a work-only include can change which settings apply outside `~/work/`. The preview must explicitly show this change in scope and default to keeping the current setup. Check that moves don't unintentionally alter relative includes, include order, or precedence across Git's config sources.
 
-Credentials for both `git` and `gh` can be stored using macOS Keychain or alternative backends depending on security and workflow requirements:
+| Step | What the TUI does | Default |
+| --- | --- | --- |
+| Inspect | Read config origins and includes, existing identities and helpers, relevant path overrides, and repository locations under approved roots. | Read-only; no broad filesystem scan. |
+| Select profiles and directories | Offer profile roots, narrower subroots, and enrollment in place. | Create only `work`; suggest `~/work/` without moving existing repositories. |
+| Reconcile existing config | Show where existing settings will continue to apply and what approved moves would change. | Keep current files, scope, and behavior. |
+| Choose credentials | Offer existing authentication or the recommended HTTPS flow. Explain any dependency install, login, or persistent side effect separately. | Reuse a compatible setup; never silently install, log in, or switch accounts. |
+| Review and apply | Show the paths, planned operations, and effective settings that will change. Let users go back or cancel, and skip optional actions. | No writes until approval; recheck for changes made since the preview. |
+| Verify | Check effective Git identity and origin, matching credential configuration, and `gh` account where applicable. Offer network authentication checks separately. | Local checks first; no unexpected network calls. |
 
-### A. For `gh` CLI
-1. **macOS Keychain (Default):** Stores OAuth tokens encrypted in the system keyring under service entries like `gh:github.com` and `gh:gecgithub01.walmart.com`. `~/.config/gh/hosts.yml` stores only usernames and protocols.
-2. **Plain-Text File (`--insecure-storage`):** Passing `gh auth login --insecure-storage` writes the `oauth_token` directly into `~/.config/gh/hosts.yml`. *Use only in headless/CI environments where Keychain is locked.*
-3. **Environment Variables (Ephemeral Override):** Setting `GH_TOKEN` (for `github.com`) or `GH_ENTERPRISE_TOKEN` (for GHES) overrides Keychain and `hosts.yml` for the current shell session.
+Create missing directories and configuration paths only after approval. Repeated setup with the same choices must leave effective configuration unchanged and must not add another include or history revision. If a requested action cannot be safely completed, explain what blocked it and how to continue; do not report a partial result as success.
 
-### B. For `git` CLI
-1. **`gh` Credential Helper (`gh auth git-credential`):** `git` delegates HTTPS credential lookups to `gh`, which fetches the active account's token from macOS Keychain.
-2. **`osxkeychain` (`git-credential-osxkeychain`):** Native macOS Git credential helper that stores HTTPS usernames and Personal Access Tokens (PATs) directly in macOS Keychain. Requires `credential.useHttpPath = true` when distinguishing two accounts on the *same* host (`github.com`).
-3. **SSH Keys + macOS Keychain (`ssh-agent`):** Private keys stored in `~/.ssh/` with passphrases saved in macOS Keychain (`UseKeychain yes` in `~/.ssh/config`).
-4. **Alternative Storage Options:**
-   * **Git Credential Manager (GCM):** Cross-platform Microsoft helper supporting OAuth/browser flows and macOS Keychain backend (`credential.helper = manager`).
-   * **Plain-Text Store (`credential.helper = store`):** Saves unencrypted credentials in `~/.git-credentials` (not recommended on developer workstations).
-   * **In-Memory Cache (`credential.helper = cache`):** Holds credentials in RAM for a set timeout (default 15 minutes).
+ 
+## 5. Listing and profile removal
 
----
+- **List:** Show managed profiles, registered roots, identities, provider accounts, and configured authentication methods without exposing credentials. Listing works offline and does not change state.
+- **Remove profile:** Preview managed files, includes, and references that would be removed. Remove only data the tool owns or has explicitly tracked for cleanup. Preserve pre-existing files, shared credentials, and resources still referenced by another profile. Removal must not erase the protected rollback baseline.
+- **Repository cleanup:** Keep repositories by default. If requested, show exact paths, require a first yes/no confirmation, then require a second typed confirmation tied to that plan. Both prompts default to keeping the repositories. Re-check the approved targets before acting.
+- **Repository safety:** Use macOS Trash for eligible repositories rather than permanent deletion. Do not follow symlinks or clean up ambiguous paths, linked worktrees, or repositories with local changes or work whose safety cannot be verified. No noninteractive bypass of the two confirmations in v1.
 
-## 5. Implementation Options (User-Driven Credential Setup)
+Candidate CLI operations: `setup`, `list`, `remove`, `rollback`, `rollback --initial`, and a profile-aware `clone`. Names and flags beyond the required behavior are provisional.
 
-Choose **one** of the three authentication architectures below depending on your preferred transport protocol and tooling.
+ 
+## 6. Manifest, history, and rollback
 
----
+### State location and baseline
 
-### Option 1: Unified `gh` Auth for Both `gh` and `git` (HTTPS) — *Recommended for HTTPS*
+- Keep the versioned manifest, size ledger, snapshots, and recovery journal in a private state subdirectory beside the executable in a stable, user-owned `bin` location. Do not put mutable state under a shared executable directory or inside a package manager's version-specific installation path. If the normal location is not suitable, require an explicit stable, private state location before enabling setup.
+- Before the first managed configuration change, record the original state of affected paths. Record file contents, existence or absence, permissions, and symlink targets as applicable. When a later operation takes over a new path, capture its pre-change state before first touching it. Protect these baseline records from pruning.
+- Record managed files and their ownership, the approved changes, and enough information to undo or recover each configuration transaction. Version the manifest schema separately from configuration revisions. Upgrade handling must preserve the baseline and retained revisions, or refuse to modify state when it cannot read them safely.
+- Do not collect credential-store contents. Treat opaque backups of existing Git config as sensitive because those files may already contain secrets. Restrict access to local state and redact paths or fields containing credential material from previews, diagnostics, and logs.
 
-`gh` manages authentication for all three accounts in macOS Keychain, and `git` borrows credentials from `gh` during `push`/`pull`. Different hosts (`github.com` vs. `gecgithub01.walmart.com`) are isolated automatically; only `github.com` requires switching active users between `~/personal/` and `~/work/`.
+### Exclusive storage limit
 
-#### Step 1: Authenticate All Three Profiles in `gh`
-```bash
-# 1. Personal account on github.com
-gh auth login --hostname github.com --git-protocol https
-
-# 2. Work Cloud account on github.com (adds second user under same host)
-gh auth login --hostname github.com --git-protocol https
-
-# 3. Work Enterprise account on GitHub Enterprise Server
-gh auth login --hostname gecgithub01.walmart.com --git-protocol https
-
-# Verify all accounts are registered
-gh auth status
-```
-
-#### Step 2: Populate Profile `.gitconfig-*` Files
-Ensure no conflicting global `helper = osxkeychain` or `extraheader` entries remain in `~/.gitconfig`.
-
-**`~/.gitconfig-personal`:**
-```ini
-[user]
-    name = Personal Name
-    email = personal@example.com
-
-[credential "https://github.com"]
-    helper =
-    helper = !/opt/homebrew/bin/gh auth git-credential
-```
-
-**`~/.gitconfig-work`:**
-```ini
-[user]
-    name = Work Name
-    email = work@walmart.com
-
-[credential "https://gecgithub01.walmart.com"]
-    helper =
-    helper = !/opt/homebrew/bin/gh auth git-credential
-
-[credential "https://github.com"]
-    helper =
-    helper = !/opt/homebrew/bin/gh auth git-credential
-```
-*(Note: Verify `gh` binary path via `which gh`; Intel Macs typically use `/usr/local/bin/gh`).*
-
-#### Step 3: Add Automatic Directory-Switching Hook to `~/.zshrc`
-Because `github.com` hosts two accounts (Personal and Work Cloud), `gh` switches the active `github.com` user when changing directories. `gecgithub01.walmart.com` remains active as your Enterprise user regardless of directory because it is a distinct host.
-
-```zsh
-auto_switch_gh() {
-  if [[ "$PWD" == "$HOME/work"* ]]; then
-    gh auth switch --hostname github.com --user WORK_CLOUD_USERNAME >/dev/null 2>&1
-  elif [[ "$PWD" == "$HOME/personal"* ]]; then
-    gh auth switch --hostname github.com --user PERSONAL_USERNAME >/dev/null 2>&1
-  fi
-}
-
-autoload -U add-zsh-hook
-add-zsh-hook chpwd auto_switch_gh
-auto_switch_gh
-```
-
----
-
-### Option 2: Standalone `git` CLI HTTPS (`osxkeychain`) + Separate `gh` CLI Auth
-
-Use this option if you want `git` HTTPS operations to work independently of `gh` (without relying on shell hooks to switch `git` credentials).
-
-#### Step 1: Enable Path-Aware Keychain Matching in `~/.gitconfig`
-By default, `osxkeychain` matches only by hostname (`github.com`), causing two `github.com` accounts to overwrite each other. Setting `useHttpPath = true` forces macOS Keychain to store separate tokens per repository/organization URL path.
-
-```ini
-[credential]
-    helper = osxkeychain
-    useHttpPath = true
-```
-
-#### Step 2: Populate Profile `.gitconfig-*` Files with Usernames
-
-**`~/.gitconfig-personal`:**
-```ini
-[user]
-    name = Personal Name
-    email = personal@example.com
-
-[credential "https://github.com"]
-    username = PERSONAL_USERNAME
-```
-
-**`~/.gitconfig-work`:**
-```ini
-[user]
-    name = Work Name
-    email = work@walmart.com
-
-[credential "https://gecgithub01.walmart.com"]
-    username = WORK_ENT_USERNAME
-
-[credential "https://github.com"]
-    username = WORK_CLOUD_USERNAME
-```
-*On first `git push` or `git pull` inside each directory, macOS will prompt for that user's Personal Access Token (PAT) and save it distinctly in macOS Keychain.*
-
-#### Step 3: Configure `gh` Separately
-Log into `gh` for CLI commands (`gh pr`, `gh issue`) using `gh auth login` and use the `~/.zshrc` `auto_switch_gh` hook from Option 1, **without** configuring `gh auth git-credential` in your `.gitconfig` files.
-
----
-
-### Option 3: `git` CLI via SSH Keys (macOS Keychain) + `gh` CLI via HTTPS/SSH
-
-Use this option if you authenticate `git` via dedicated SSH keypairs per account while `gh` uses macOS Keychain tokens for API calls.
-
-#### Step 1: Generate Separate SSH Keys & Add to macOS Keychain
-```bash
-ssh-keygen -t ed25519 -C "personal@example.com" -f ~/.ssh/id_ed25519_personal
-ssh-keygen -t ed25519 -C "work@walmart.com" -f ~/.ssh/id_ed25519_work_cloud
-ssh-keygen -t ed25519 -C "work@walmart.com" -f ~/.ssh/id_ed25519_work_ent
-
-# Store key passphrases in macOS Keychain
-ssh-add --apple-use-keychain ~/.ssh/id_ed25519_personal
-ssh-add --apple-use-keychain ~/.ssh/id_ed25519_work_cloud
-ssh-add --apple-use-keychain ~/.ssh/id_ed25519_work_ent
-```
-*(Upload each corresponding `.pub` public key to its respective GitHub / GHES account settings).*
-
-#### Step 2: Configure SSH Host Aliases in `~/.ssh/config`
-```ssh-config
-Host github-personal
-    HostName github.com
-    User git
-    AddKeysToAgent yes
-    UseKeychain yes
-    IdentityFile ~/.ssh/id_ed25519_personal
-
-Host github-work-cloud
-    HostName github.com
-    User git
-    AddKeysToAgent yes
-    UseKeychain yes
-    IdentityFile ~/.ssh/id_ed25519_work_cloud
-
-Host github-work-ent
-    HostName gecgithub01.walmart.com
-    User git
-    AddKeysToAgent yes
-    UseKeychain yes
-    IdentityFile ~/.ssh/id_ed25519_work_ent
-```
-
-#### Step 3: Map SSH Aliases Automatically in Profile `.gitconfig-*` Files
-Using `url.<alias>.insteadOf` allows you to clone standard SSH URLs without manually editing remote URLs:
-
-**`~/.gitconfig-personal`:**
-```ini
-[user]
-    name = Personal Name
-    email = personal@example.com
-
-[url "git@github-personal:"]
-    insteadOf = git@github.com:
-```
-
-**`~/.gitconfig-work`:**
-```ini
-[user]
-    name = Work Name
-    email = work@walmart.com
-
-[url "git@github-work-cloud:"]
-    insteadOf = git@github.com:
-
-[url "git@github-work-ent:"]
-    insteadOf = git@gecgithub01.walmart.com:
-```
-
-#### Step 4: Configure `gh` CLI
-1. Run `gh auth login` for each of the three accounts (select `SSH` as preferred Git protocol if cloning via `gh repo clone`).
-2. Add the `auto_switch_gh` hook to `~/.zshrc` (from Option 1) so `gh pr` and `gh api` commands target the active `github.com` account in each directory.
-
----
-
-## 6. Verification Checklist
-
-Run these checks inside a repository under each directory (`~/personal/` and `~/work/`):
-
-1. **Identity Check:** `git config user.email` returns the expected profile email.
-2. **Origin Trace:** `git config --show-origin user.email` confirms the value originates from `~/.gitconfig-personal` or `~/.gitconfig-work`.
-3. **Credential Helper Trace (Options 1 & 2):** `git config --show-origin credential.https://github.com.helper` confirms the active helper.
-4. **`gh` Active User Check:** `gh auth status` shows the active checkmark (`✓`) on the matching username for `github.com` (and confirms your Enterprise account is logged in under `gecgithub01.walmart.com`).
-5. **Transport Check:**
-   * *HTTPS (Options 1 & 2):* `git ls-remote origin` succeeds without prompting for a password.
-   * *SSH (Option 3):* `ssh -T git@github-personal`, `ssh -T git@github-work-cloud`, and `ssh -T git@github-work-ent` authenticate as the expected usernames.
+- Keep the combined stored state **strictly below 100 MB**, defined as **100,000,000 bytes**. Count the manifest, ledger, snapshots, and recovery journal. Record per-version sizes and total stored bytes in the ledger and check actual on-disk sizes rather than trusting stale counters.
+- Before an operation would reach or exceed the limit, prune the oldest eligible revisions until it fits. Never prune the initial baseline, first-touch baseline records, or data needed to recover an in-progress transaction. Pruning must leave retained revisions restorable.
+- If protected state and the pending write cannot fit safely, refuse the configuration change without discarding the baseline. Serialize competing writers and account for staging or recovery space before applying changes.
+
+### Restore and failure recovery
+
+- `rollback` restores a retained configuration revision. `rollback --initial` restores the configuration the tool took over to its original state, even after ordinary revisions have been pruned. Preview what will be restored or removed and require approval.
+- Restore original files and their locations. Remove tool-created config files only when safe, and remove tool-created directories only when empty. Detect edits made outside the tool and show conflicts instead of silently overwriting them. Do not undo unrelated changes made elsewhere on the system.
+- Coordinate writes so interrupted operations have an explicit recovery path. Use safe replacement for individual files and a journal for multi-file transactions. Incomplete application or rollback must not be reported as success.
+- Credential login, dependency installation, and moving repositories to Trash have external effects that configuration rollback cannot guarantee to undo. Disclose these limits before the user approves those operations. Rollback must not silently uninstall `gh`, revoke credentials, or promise repository recovery.
+
+ 
+## 7. Non-functional requirements
+
+- **Paths and portability:** Centralize platform path resolution and credential-store integration. Honor applicable overrides, including `HOME`, `PATH`, `XDG_CONFIG_HOME`, `GIT_CONFIG_GLOBAL`, and `GH_CONFIG_DIR`. Do not assume a Homebrew prefix or that `~/.gitconfig` is always the active global entry point. Support paths with spaces and preserve path and symlink semantics.
+- **Runtime and dependency cache:** Ship a native Apple Silicon binary that does not require Rust or Cargo at runtime. Commit `Cargo.lock`, build releases with locked dependencies, and reuse Cargo dependency/build caches in CI. Fetch optional authentication tooling only during an approved setup flow.
+- **Local cache and offline behavior:** Listing and local inspection work without network access. The manifest is authoritative state, not a cache. Do not build a token cache. Any future discovery cache is disposable; stale cache entries cannot authorize config writes, pruning, or repository cleanup.
+- **Safety and usability:** Make failures visible and actionable. Keep previews, local diagnostics, and logs free of credentials. Verify the effective configuration, not just the presence of files. Do not rely on global shell changes to make ordinary Git commands work.
+
+ 
+## 8. Acceptance criteria
+
+1. Default setup offers only `work`; declining a reconciliation step leaves the relevant existing setup unchanged. Moving a Git config preserves its original contents and previews any change in scope outside the managed root.
+2. Verify the effective author and its origin in repositories under a managed root, a narrower subroot, a registered existing directory, and an unmanaged root. Existing local and worktree overrides continue to win where applicable.
+3. Verify GitHub.com plus GHES and GitHub-compatible fallback scenarios separately from Bitbucket helper behavior. For two accounts on the same host, parallel Git operations from different roots use the intended credentials without relying on shared `gh` account switching. Verify first-clone behavior where account selection is otherwise ambiguous.
+4. Repeat setup without producing duplicate entries or spurious revisions. Interrupt a multi-file change and confirm the recovery path restores a consistent state. Simulate an external config edit and confirm rollback surfaces the conflict.
+5. Test retention below, at, and above 100,000,000 bytes. At the boundary, prune oldest eligible revisions or refuse the write. Verify that retained revisions still restore and that initial rollback works after pruning, including restoration of a moved config and paths that were originally absent.
+6. Verify offline listing and that profile removal keeps repositories and shared credentials. Repositories move to Trash only after two valid confirmations, and a changed or ineligible target remains untouched.
+7. Verify path overrides, paths with spaces, and a read-only or package-managed executable location on Apple Silicon macOS. Verify the shipped binary can list and inspect without Rust, Cargo, or network access.
+
+ 
+## 9. Decisions to close before implementation
+
+- Walk through a migration with an existing personal GitHub.com account, a work GitHub.com account, and GHES. Confirm the TUI previews, defaults, and handling of existing settings outside `~/work/`.
+- Validate the intended Keychain and helper workflows, including how to verify storage without exposing tokens; identify the supported same-host and Bitbucket fallback combinations. Do not expand v1 to alternative profile selectors or isolated `gh` shell contexts without a separate decision.
+- Confirm clone and linked-worktree routing behavior, the supported install/state directory layouts, the minimum macOS and tool versions, and the still-provisional CLI names and flags.
