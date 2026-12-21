@@ -6,7 +6,6 @@
 
 This specification consolidates the original multi-profile Git and GitHub CLI setup with the product requirements. Finalize the open decisions and validate the integration assumptions before starting implementation.
 
- 
 ## 1. Scope and defaults
 
 **Setup defaults to creating only a `work` profile. Any existing Git setup—personal, work, custom, or unclassified—is preserved unless the user explicitly approves a change during reconciliation.**
@@ -16,7 +15,6 @@ This specification consolidates the original multi-profile Git and GitHub CLI se
 - After setup, users continue to run their existing `git` and `gh` commands. The manager is not required as the entry point for routine Git operations.
 - Design path resolution and platform integrations so Windows and Linux can be added later. Do not claim support for those systems or Intel macOS in the first release.
 
- 
 ## 2. Profiles, identities, and account selection
 
 **Git author identity and authentication are independent.** An identity supplies `user.name` and `user.email`. A provider account is keyed by provider, hostname, and account name, and has a credential method. The manager assigns identities and accounts through profile rules; it must not infer the authentication account from an author email.
@@ -37,6 +35,19 @@ For an unregistered directory, offer to create a subroot, register the directory
 
 `gitdir:` evaluates the repository's Git directory, not simply the shell's working directory. Linked worktrees, Git directories outside the checkout, and symlinked paths must be verified before the tool claims to route them correctly. When native Git cannot reliably select a destination profile during the first private clone, offer a profile-aware clone that applies the resolved configuration for that command only. Do not rewrite global config or expose credentials on the command line to perform the clone.
 
+
+#### Generated `includeIf` example
+
+The tool generates rules like these from the approved directories and config paths. This example shows both profiles; setup generates the personal rule only if the user opts in. It does not replace existing settings without the reconciliation process below.
+
+```ini
+[includeIf "gitdir:~/personal/"]
+    path = ~/.gitconfig-personal
+
+[includeIf "gitdir:~/work/"]
+    path = ~/.gitconfig-work
+```
+
 ### Git configuration precedence
 
 For single-valued settings such as `user.email`, the usual highest-to-lowest order is command-line overrides, enabled worktree config, repository-local config, global config, and system config. With the default global paths, Git reads the XDG global file before `~/.gitconfig`. Includes are evaluated where they appear. Credential helpers are multi-valued: their order and any empty reset entries matter, so a scalar precedence check is not sufficient.
@@ -52,12 +63,97 @@ For single-valued settings such as `user.email`, the usual highest-to-lowest ord
 - `includeIf` does not switch the active `gh` API account. Show the effective `gh` account where supported and document explicit switching. Do not install an automatic directory hook that changes the shared active account. An opt-in isolated shell context is a design option, not a v1 promise.
 - Detect relevant credential environment overrides, such as `GH_TOKEN` or `GH_ENTERPRISE_TOKEN`, without displaying their values. Warn when an override prevents verifying the selected account.
 
+
+#### `gh` login and generated HTTPS configuration examples
+
+After resolving or installing `gh`, the tool checks for a suitable existing login. If login is needed and the user approves, guide them through the supported flow for that account and verify the result before configuring the helper. The original commands below show three accounts for illustration; setup uses only the selected accounts and hostnames.
+
+```bash
+# 1. Personal account on github.com
+gh auth login --hostname github.com --git-protocol https
+
+# 2. Work Cloud account on github.com (adds second user under same host)
+gh auth login --hostname github.com --git-protocol https
+
+# 3. Work Enterprise account on GitHub Enterprise Server
+gh auth login --hostname gecgithub01.walmart.com --git-protocol https
+
+# Verify all accounts are registered
+gh auth status
+```
+
+The tool generates helper settings like these only for routes where account selection is verified. It uses the actual `gh` executable path, selected accounts and hosts, and configured identity rather than copying the example values. The empty `helper` entry resets earlier applicable helpers for that credential context; the preview must show the effect rather than removing entries from the user's existing config.
+
+**`~/.gitconfig-personal`:**
+
+```ini
+[user]
+    name = Personal Name
+    email = personal@example.com
+
+[credential "https://github.com"]
+    helper =
+    helper = !/opt/homebrew/bin/gh auth git-credential
+```
+
+**`~/.gitconfig-work`:**
+
+```ini
+[user]
+    name = Work Name
+    email = work@walmart.com
+
+[credential "https://gecgithub01.walmart.com"]
+    helper =
+    helper = !/opt/homebrew/bin/gh auth git-credential
+
+[credential "https://github.com"]
+    helper =
+    helper = !/opt/homebrew/bin/gh auth git-credential
+```
+
 ### Plain Git and existing authentication
 
 - If the user declines `gh`, continue with plain `git` and a compatible credential helper. Git itself does not provide generic OAuth login. For GitHub, GHES, Bitbucket, or another supported provider, use an existing provider-compatible OAuth helper where available. Otherwise, explain the provider's supported token flow and offer secure storage via macOS Keychain, for example through `osxkeychain`.
 - Verify that the helper distinguishes the intended accounts. Where needed and supported, scope credentials by URL path and username. The mere presence of a Keychain entry does not prove correct account routing.
 - Preserve existing SSH aliases, keys, remote URLs, and settings unless the user approves an in-scope change. Automated SSH provisioning, key uploads, and SSH alias rewrites are not requirements for the first release.
 - Report existing incompatible helpers, plaintext credential sources, or authentication overrides without exposing their contents. Do not delete, revoke, or migrate credentials silently.
+
+
+#### Generated `osxkeychain` fallback example
+
+When `osxkeychain` is selected, the tool generates these settings in manager-owned config scoped to the approved profiles, not by editing the original global file. These examples show path-aware credential matching and per-host account names. Add those settings only where the selected credential route needs them and verify that the effective helper resolves the intended account.
+
+```ini
+[credential]
+    helper = osxkeychain
+    useHttpPath = true
+```
+
+**`~/.gitconfig-personal`:**
+
+```ini
+[user]
+    name = Personal Name
+    email = personal@example.com
+
+[credential "https://github.com"]
+    username = PERSONAL_USERNAME
+```
+
+**`~/.gitconfig-work`:**
+
+```ini
+[user]
+    name = Work Name
+    email = work@walmart.com
+
+[credential "https://gecgithub01.walmart.com"]
+    username = WORK_ENT_USERNAME
+
+[credential "https://github.com"]
+    username = WORK_CLOUD_USERNAME
+```
 
  
 ## 4. Setup and reconciliation TUI
@@ -76,6 +172,22 @@ Moving a global config into a work-only include can change which settings apply 
 | Verify | Check effective Git identity and origin, matching credential configuration, and `gh` account where applicable. Offer network authentication checks separately. | Local checks first; no unexpected network calls. |
 
 Create missing directories and configuration paths only after approval. Repeated setup with the same choices must leave effective configuration unchanged and must not add another include or history revision. If a requested action cannot be safely completed, explain what blocked it and how to continue; do not report a partial result as success.
+
+
+### Verification examples
+
+Check the effective author name and email, their origins, and the URL-matched credential helper settings in a repository using the selected route. For `gh`, verify the account separately. An approved network check such as `git ls-remote origin` can verify read access, but its success alone does not establish which account was used.
+
+The original diagnostic commands below are useful when inspecting the setup manually. The tool should report only the settings needed to explain the result. Full config output may contain sensitive values and must not be copied into tool logs or shared without redaction.
+
+```bash
+# List every active setting and the exact file it originated from
+git config --list --show-origin
+
+# Verify which file won for a specific key
+git config --show-origin user.email
+git config --show-origin credential.helper
+```
 
  
 ## 5. Listing and profile removal
@@ -135,3 +247,92 @@ Candidate CLI operations: `setup`, `list`, `remove`, `rollback`, `rollback --ini
 - Walk through a migration with an existing personal GitHub.com account, a work GitHub.com account, and GHES. Confirm the TUI previews, defaults, and handling of existing settings outside `~/work/`.
 - Validate the intended Keychain and helper workflows, including how to verify storage without exposing tokens; identify the supported same-host and Bitbucket fallback combinations. Do not expand v1 to alternative profile selectors or isolated `gh` shell contexts without a separate decision.
 - Confirm clone and linked-worktree routing behavior, the supported install/state directory layouts, the minimum macOS and tool versions, and the still-provisional CLI names and flags.
+
+
+## Appendix A. Legacy manual setup examples
+
+These original examples are reference only. The tool does not install the zsh hook or provision SSH in v1.
+
+### Directory-switching zsh hook
+
+This hook changes the shared active `gh` account and can interfere with other terminals. Its prefix tests can also match sibling directories such as `~/workspace`. It is not the tool's directory-routing mechanism.
+
+```zsh
+auto_switch_gh() {
+  if [[ "$PWD" == "$HOME/work"* ]]; then
+    gh auth switch --hostname github.com --user WORK_CLOUD_USERNAME >/dev/null 2>&1
+  elif [[ "$PWD" == "$HOME/personal"* ]]; then
+    gh auth switch --hostname github.com --user PERSONAL_USERNAME >/dev/null 2>&1
+  fi
+}
+
+autoload -U add-zsh-hook
+add-zsh-hook chpwd auto_switch_gh
+auto_switch_gh
+```
+
+
+### Manual SSH setup for Git, with separate `gh` authentication
+
+**Generate distinct keys and add them to macOS Keychain:**
+
+```bash
+ssh-keygen -t ed25519 -C "personal@example.com" -f ~/.ssh/id_ed25519_personal
+ssh-keygen -t ed25519 -C "work@walmart.com" -f ~/.ssh/id_ed25519_work_cloud
+ssh-keygen -t ed25519 -C "work@walmart.com" -f ~/.ssh/id_ed25519_work_ent
+
+# Store key passphrases in macOS Keychain
+ssh-add --apple-use-keychain ~/.ssh/id_ed25519_personal
+ssh-add --apple-use-keychain ~/.ssh/id_ed25519_work_cloud
+ssh-add --apple-use-keychain ~/.ssh/id_ed25519_work_ent
+```
+
+**Host aliases in `~/.ssh/config`:**
+
+```ssh-config
+Host github-personal
+    HostName github.com
+    User git
+    AddKeysToAgent yes
+    UseKeychain yes
+    IdentityFile ~/.ssh/id_ed25519_personal
+
+Host github-work-cloud
+    HostName github.com
+    User git
+    AddKeysToAgent yes
+    UseKeychain yes
+    IdentityFile ~/.ssh/id_ed25519_work_cloud
+
+Host github-work-ent
+    HostName gecgithub01.walmart.com
+    User git
+    AddKeysToAgent yes
+    UseKeychain yes
+    IdentityFile ~/.ssh/id_ed25519_work_ent
+```
+
+**`~/.gitconfig-personal`:**
+
+```ini
+[user]
+    name = Personal Name
+    email = personal@example.com
+
+[url "git@github-personal:"]
+    insteadOf = git@github.com:
+```
+
+**`~/.gitconfig-work`:**
+
+```ini
+[user]
+    name = Work Name
+    email = work@walmart.com
+
+[url "git@github-work-cloud:"]
+    insteadOf = git@github.com:
+
+[url "git@github-work-ent:"]
+    insteadOf = git@gecgithub01.walmart.com:
+```
